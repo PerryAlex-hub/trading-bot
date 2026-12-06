@@ -44,8 +44,9 @@ from ..db.repo import (
     SignalRepo,
 )
 from ..execution.tracker import PaperTracker
-from ..models import Side, SignalStatus, Tier, Timeframe
+from ..models import RiskDecision, RiskVeto, Side, SignalStatus, Tier, Timeframe  # noqa: E402 - grouped with models below
 from ..notify.telegram import TelegramNotifier
+from ..reasoning import review_setup
 from ..risk.gate import PortfolioState, RiskGate
 from ..settings import Settings, TradingMode, get_settings
 from ..strategy.setup import build_setup
@@ -500,8 +501,72 @@ def _process(
             )
         return
 
-    # --- approved ---------------------------------------------------------
+    # --- approved by the rules; now the second opinion -------------------
     size = decision.size
+
+    # The reviewer runs only on proposals the deterministic gate has already
+    # approved, and can only veto or add warnings - see the reasoning package
+    # docstring. Inert without an API key, and inert on any failure, so this
+    # call cannot stop signals from arriving.
+    review = review_setup(
+        snapshot=snapshot,
+        setup=setup,
+        size=size,
+        gate_warnings=decision.warnings,
+        settings=settings,
+    )
+    warnings = tuple(decision.warnings)
+    if review.available and review.concerns:
+        warnings += tuple(f"AI review: {concern}" for concern in review.concerns)
+
+    if review.blocks:
+        # Journalled as a rejection with the reviewer's reasoning attached, so
+        # the vetoes it adds can later be scored against the trades the rules
+        # would have taken on their own.
+        with session_scope() as session:
+            SignalRepo(session).record(
+                symbol=snapshot.symbol,
+                tier=snapshot.tier.value,
+                side=snapshot.side,
+                status=SignalStatus.REJECTED_RISK,
+                bar_time=snapshot.bar_time,
+                timeframe=snapshot.timeframe,
+                setup=setup,
+                score=Decimal(str(round(snapshot.score, 6))),
+                features=features,
+                reasons={
+                    "top": list(snapshot.confluence.top_reasons()),
+                    "review": review.to_dict(),
+                },
+                vetoes={
+                    "rules": [
+                        {"rule": "reasoning.veto", "detail": review.rationale},
+                        *[
+                            {"rule": "reasoning.concern", "detail": concern}
+                            for concern in review.concerns
+                        ],
+                    ]
+                },
+                run_id=run_id,
+            )
+        result.rejected += 1
+        log.info("%s vetoed by review: %s", snapshot.symbol, review.rationale)
+        if notifier is not None and notifier.enabled:
+            notifier.send(
+                notifier.rejection_message(
+                    symbol=snapshot.symbol,
+                    side=snapshot.side,
+                    decision=RiskDecision(
+                        approved=False,
+                        vetoes=(RiskVeto("reasoning.veto", review.rationale),),
+                    ),
+                    score=snapshot.score,
+                    setup=setup,
+                    reasons=tuple(snapshot.confluence.top_reasons()),
+                )
+            )
+        return
+
     result.approved += 1
 
     with session_scope() as session:
@@ -520,6 +585,7 @@ def _process(
                 "entry_basis": proposal.entry_basis,
                 "stop_basis": proposal.stop_basis,
                 "target_basis": proposal.target_basis,
+                "review": review.to_dict(),
             },
             vetoes=None,
             quantity=size.quantity if size else None,

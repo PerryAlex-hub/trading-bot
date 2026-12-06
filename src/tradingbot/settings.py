@@ -108,9 +108,12 @@ class Settings(BaseSettings):
     # -- reasoning layer --------------------------------------------------
     anthropic_api_key: SecretStr | None = None
     # Judgment layer. Deliberately pinned: an analyst whose model silently
-    # changes underneath a live journal makes the journal meaningless.
-    anthropic_model: str = "claude-opus-5"
+    # changes underneath a live journal makes the journal meaningless. Every
+    # verdict records the model that produced it for the same reason.
+    anthropic_model: str = "claude-opus-5-5"
     anthropic_max_tokens: int = 4096
+    # Off until an API key exists. The reviewer can only veto or flag, so
+    # leaving it off costs nothing but the second opinion.
     reasoning_enabled: bool = False
 
     # -- behaviour --------------------------------------------------------
