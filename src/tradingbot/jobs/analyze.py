@@ -29,6 +29,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 from ..analysis import SymbolData, analyse_universe
 from ..analysis.snapshot import FeatureSnapshot
@@ -46,7 +47,7 @@ from ..db.repo import (
 from ..execution.tracker import PaperTracker
 from ..models import RiskDecision, RiskVeto, Side, SignalStatus, Tier, Timeframe  # noqa: E402 - grouped with models below
 from ..notify.telegram import TelegramNotifier
-from ..reasoning import review_setup
+from ..reasoning import ReviewVerdict, review_setup
 from ..risk.gate import PortfolioState, RiskGate
 from ..settings import Settings, TradingMode, get_settings
 from ..strategy.setup import build_setup
@@ -290,6 +291,33 @@ def run_catch_up(
     return result
 
 
+def _store_verdict(repo: SignalRepo, signal: Any, review: ReviewVerdict) -> None:
+    """Persist a review into the signal's own analyst columns.
+
+    The schema has had analyst_verdict / analyst_confidence /
+    analyst_rationale / analyst_model since before this layer existed, and the
+    API already serves them. Using them instead of the reasons JSON is what
+    makes the layer measurable: "what did trades the reviewer flagged actually
+    return" is a query against a column, not a scan through documents.
+
+    An unavailable review is recorded as `unavailable` rather than skipped, so
+    an outage cannot later be mistaken for agreement.
+    """
+    if signal is None:
+        return
+    repo.set_analyst_verdict(
+        signal,
+        verdict=review.stance.value if review.available else "unavailable",
+        confidence=(
+            Decimal(str(round(review.confidence, 4)))
+            if review.confidence is not None
+            else None
+        ),
+        rationale=(review.rationale or None),
+        model=review.model,
+    )
+
+
 def _missed_bars(
     runs: RunRepo,
     *,
@@ -524,7 +552,8 @@ def _process(
         # the vetoes it adds can later be scored against the trades the rules
         # would have taken on their own.
         with session_scope() as session:
-            SignalRepo(session).record(
+            repo = SignalRepo(session)
+            vetoed = repo.record(
                 symbol=snapshot.symbol,
                 tier=snapshot.tier.value,
                 side=snapshot.side,
@@ -534,10 +563,7 @@ def _process(
                 setup=setup,
                 score=Decimal(str(round(snapshot.score, 6))),
                 features=features,
-                reasons={
-                    "top": list(snapshot.confluence.top_reasons()),
-                    "review": review.to_dict(),
-                },
+                reasons={"top": list(snapshot.confluence.top_reasons())},
                 vetoes={
                     "rules": [
                         {"rule": "reasoning.veto", "detail": review.rationale},
@@ -549,6 +575,7 @@ def _process(
                 },
                 run_id=run_id,
             )
+            _store_verdict(repo, vetoed, review)
         result.rejected += 1
         log.info("%s vetoed by review: %s", snapshot.symbol, review.rationale)
         if notifier is not None and notifier.enabled:
@@ -585,7 +612,6 @@ def _process(
                 "entry_basis": proposal.entry_basis,
                 "stop_basis": proposal.stop_basis,
                 "target_basis": proposal.target_basis,
-                "review": review.to_dict(),
             },
             vetoes=None,
             quantity=size.quantity if size else None,
@@ -595,6 +621,7 @@ def _process(
             risk_amount=size.risk_amount if size else None,
             run_id=run_id,
         )
+        _store_verdict(SignalRepo(session), signal, review)
         signal_id = signal.id
 
     tracked = False

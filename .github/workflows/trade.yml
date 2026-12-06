@@ -113,6 +113,12 @@ jobs:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # The key alone does nothing: the reviewer also checks this flag, which
+      # defaults to false in code. Without this line the layer stays silently
+      # off in production even with the secret set - a repository VARIABLE
+      # rather than a secret, so whether the reviewer is running is visible at
+      # a glance instead of being a guess.
+      REASONING_ENABLED: ${{ vars.REASONING_ENABLED || 'false' }}
       # signal_only or paper. There is no live mode: this project holds no
       # exchange credentials and contains no code that could place an order.
       # A repository VARIABLE rather than a secret, so the mode is visible.

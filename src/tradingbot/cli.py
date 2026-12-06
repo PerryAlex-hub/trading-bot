@@ -35,6 +35,7 @@ from rich.progress import (
 )
 from rich.table import Table
 
+from .models import Side, Timeframe, TradeSetup
 from .settings import configure_logging, get_settings
 
 app = typer.Typer(
@@ -559,6 +560,167 @@ def backtest(
             )
 
 
+@app.command("review-last")
+def review_last(
+    limit: int = typer.Option(1, "--limit", help="How many recent signals to review"),
+) -> None:
+    """Re-run the AI reviewer against recent journalled signals.
+
+    Exists so the reasoning layer can be verified the moment a key is added,
+    instead of waiting for the next setup to appear. It replays signals that
+    are already recorded: nothing is journalled, nothing is traded, and the
+    verdicts shown here change no decision.
+    """
+    from .db.engine import session_scope
+    from .db.repo import SignalRepo
+    from .reasoning import SignalReviewer
+
+    settings = get_settings()
+    reviewer = SignalReviewer.from_settings(settings)
+    if not reviewer.enabled:
+        console.print(
+            "[red]No ANTHROPIC_API_KEY.[/red] The reviewer is inert without one; "
+            "signals still flow on the deterministic rules alone."
+        )
+        raise typer.Exit(code=1)
+    if not settings.reasoning_enabled:
+        console.print(
+            "[yellow]REASONING_ENABLED is false[/yellow], so scheduled runs will "
+            "not review anything. Reviewing here anyway so the key can be tested."
+        )
+
+    console.print(f"[bold]model[/bold] {reviewer.model}")
+
+    with session_scope() as session:
+        signals = SignalRepo(session).recent(limit=50)
+        # Only signals that got far enough to have a setup can be reviewed.
+        candidates = [
+            s for s in signals if s.entry is not None and s.stop is not None
+        ][:limit]
+        rows = [
+            (s.symbol, s.side, s.bar_time, s.entry, s.stop,
+             s.target_1, s.score, s.features, s.reasons)
+            for s in candidates
+        ]
+
+    if not rows:
+        console.print("[yellow]No journalled signal carries a setup yet.[/yellow]")
+        raise typer.Exit(code=1)
+
+    for symbol, side, bar_time, entry, stop, target, score, features, reasons in rows:
+        console.print(f"\n[bold]{symbol}[/bold] {side} {bar_time:%Y-%m-%d %H:%M} "
+                      f"score {float(score or 0):+.3f}")
+        setup = TradeSetup(
+            symbol=symbol,
+            side=Side(side),
+            entry=entry,
+            stop=stop,
+            targets=(target,) if target is not None else (),
+            timeframe=Timeframe.H4,
+        )
+        snapshot = _ReplaySnapshot(
+            symbol, bar_time, features or {}, reasons or {}, entry, score
+        )
+        verdict = reviewer.review(snapshot=snapshot, setup=setup, size=None)
+
+        if not verdict.available:
+            console.print(f"  [red]no review[/red]: {verdict.error or 'unavailable'}")
+            continue
+        colour = {"concur": "green", "flag": "yellow", "veto": "red"}[verdict.stance.value]
+        console.print(f"  [{colour}]{verdict.stance.value.upper()}[/{colour}] "
+                      f"({verdict.confidence if verdict.confidence is not None else 'n/a'}) "
+                      f"{verdict.rationale}")
+        for concern in verdict.concerns:
+            console.print(f"    - {concern}")
+
+
+class _ReplaySnapshot:
+    """Enough of a FeatureSnapshot to re-render a journalled signal's prompt.
+
+    The journal stores the computed features as JSON rather than the dataclass,
+    so a replay reconstructs the shape the prompt builder reads. Deliberately
+    minimal: this path is for testing the key and seeing a verdict, not for
+    making decisions, so a missing field degrades to "n/a" instead of raising.
+    """
+
+    def __init__(
+        self, symbol, bar_time, features: dict, reasons: dict, price, score=None
+    ) -> None:
+        from .analysis.regime import MarketRegime, RegimeState
+        from .models import Tier, Trend
+
+        regime_data = (features.get("regime") or {}) if isinstance(features, dict) else {}
+        raw = features if isinstance(features, dict) else {}
+        indicators = raw.get("indicators") or raw
+        top = (reasons.get("top") or []) if isinstance(reasons, dict) else []
+
+        def trend_of(value, default=Trend.RANGE):
+            try:
+                return Trend(value)
+            except (ValueError, TypeError):
+                return default
+
+        outer = self
+
+        # Bound outside the class body on purpose: assigning `score` inside
+        # it would shadow this parameter and fail to resolve.
+        score_value = float(score) if score is not None else 0.0
+
+        class _Confluence:
+            # Passed through rather than defaulted: a reviewer told the score
+            # is 0.000 on a short has been handed a false fact, which is worse
+            # than being handed none.
+            score = score_value
+
+            def top_reasons(self, count: int = 5):
+                return tuple(str(item) for item in top[:count])
+
+        class _Indicators:
+            rsi = indicators.get("rsi")
+            adx = indicators.get("adx")
+            atr_pct = indicators.get("atr_pct")
+
+        class _Structure:
+            trend = trend_of(regime_data.get("btc_trend"))
+            range_position = None
+
+        class _Levels:
+            def nearest_support(self, _price):
+                return None
+
+            def nearest_resistance(self, _price):
+                return None
+
+        self.symbol = symbol
+        self.tier = Tier.SATELLITE
+        self.timeframe = Timeframe.H4
+        self.bar_time = bar_time
+        self.price = float(price) if price is not None else 0.0
+        self.confluence = _Confluence()
+        self.indicators = _Indicators()
+        self.structure = _Structure()
+        self.levels = _Levels()
+        try:
+            state = RegimeState(regime_data.get("state", "neutral"))
+        except (ValueError, TypeError):
+            state = RegimeState.NEUTRAL
+        self.regime = MarketRegime(
+            state=state,
+            btc_trend=trend_of(regime_data.get("btc_trend")),
+            btc_rsi=regime_data.get("btc_rsi"),
+            btc_atr_pct=regime_data.get("btc_atr_pct"),
+            eth_btc_trend=None,
+            btc_above_200ema=regime_data.get("btc_above_200ema"),
+            alt_breadth=regime_data.get("alt_breadth"),
+        )
+        self.chart_patterns = ()
+        self.candle_patterns = ()
+        self.divergences = ()
+        self.higher_timeframes = ()
+        self.lower_timeframes = ()
+        del outer
+
+
 @app.command("clear-breaker")
 def clear_breaker() -> None:
     """Manually clear an active circuit breaker."""
@@ -945,6 +1107,31 @@ def doctor() -> None:
             console.print(
                 f"  bot commands     {len(settings.allowed_chat_ids())} authorised chat(s)"
             )
+
+    # --- reasoning layer --------------------------------------------------
+    # Two independent switches, and having one without the other is silent.
+    # A key with the flag off reviews nothing; the flag on without a key is
+    # inert. Both states look identical in the logs, hence this check.
+    console.print("\n[bold]Reasoning layer[/bold]")
+    has_key = settings.anthropic_api_key is not None
+    if settings.reasoning_enabled and has_key:
+        console.print(f"  reviewer         [green]active[/green] ({settings.anthropic_model})")
+        console.print("  authority        veto or flag only; cannot size or widen risk")
+    elif settings.reasoning_enabled and not has_key:
+        problems.append(
+            "REASONING_ENABLED is true but ANTHROPIC_API_KEY is unset, so every "
+            "review is skipped. Signals still flow on the deterministic rules."
+        )
+        console.print("  reviewer         [red]enabled with no key[/red]")
+    elif has_key and not settings.reasoning_enabled:
+        warnings.append(
+            "ANTHROPIC_API_KEY is set but REASONING_ENABLED is false, so no "
+            "review runs. Set the repository variable REASONING_ENABLED=true "
+            "to turn it on; `tradingbot review-last` tests the key either way."
+        )
+        console.print("  reviewer         [yellow]key present, flag off[/yellow]")
+    else:
+        console.print("  reviewer         off (no key, flag off)")
 
     # --- data coverage ----------------------------------------------------
     # The check that would have caught the real failure on day one: a symbol
