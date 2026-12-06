@@ -453,3 +453,182 @@ class TestDirectionalSymmetry:
         assert up.state is not down.state
         assert up.btc_trend.is_up
         assert not down.btc_trend.is_up
+
+
+class TestCorrelationDecay:
+    """Repeated observations must not crowd out independent ones.
+
+    Found by the review layer on its first live run: 5.45 of 7.17 total weight
+    on a real BTCUSDT signal - 76% - was one observation. trend_alignment,
+    higher_timeframe, structure and supertrend are four instruments asking
+    which way one series is trending, and they cannot disagree.
+    """
+
+    def _ev(self, name, contribution, weight):
+        from tradingbot.analysis.confluence import Evidence
+
+        return Evidence(name, contribution, weight, f"{name} reason")
+
+    def _score(self, items):
+        scored = [i for i in items if i.effective_weight > 0]
+        total = sum(i.effective_weight for i in scored)
+        return (sum(i.weighted for i in scored) / total) if total else 0.0
+
+    def test_the_trend_family_is_one_group(self) -> None:
+        from tradingbot.analysis.confluence import CORRELATION_GROUPS
+
+        for name in ("trend_alignment", "higher_timeframe", "structure", "supertrend"):
+            assert CORRELATION_GROUPS[name] == "trend"
+
+    def test_repeated_evidence_is_discounted_geometrically(self) -> None:
+        from tradingbot.analysis.confluence import apply_correlation_decay
+
+        items = apply_correlation_decay([
+            self._ev("trend_alignment", -1.0, 1.8),
+            self._ev("higher_timeframe", -1.0, 1.6),
+            self._ev("structure", -0.6, 2.0),
+            self._ev("supertrend", -1.0, 1.0),
+        ])
+        by_name = {i.name: i for i in items}
+        # Ranked by the weight each would carry, strongest keeps its full prior.
+        assert by_name["trend_alignment"].correlation_discount == 1.0
+        assert by_name["higher_timeframe"].correlation_discount == 0.5
+        assert by_name["structure"].correlation_discount == 0.25
+        assert by_name["supertrend"].correlation_discount == 0.125
+
+    def test_independent_evidence_gains_share_of_the_vote(self) -> None:
+        """The actual point: let a dissenting reading be heard."""
+        from tradingbot.analysis.confluence import apply_correlation_decay
+
+        raw = [
+            self._ev("trend_alignment", -1.0, 1.8),
+            self._ev("higher_timeframe", -1.0, 1.6),
+            self._ev("structure", -0.6, 2.0),
+            self._ev("supertrend", -1.0, 1.0),
+            self._ev("momentum", 0.25, 1.0),   # the lone independent voice
+        ]
+        before_total = sum(i.effective_weight for i in raw)
+        after = apply_correlation_decay(raw)
+        after_total = sum(i.effective_weight for i in after)
+        momentum = next(i for i in after if i.name == "momentum")
+
+        share_before = 1.0 / before_total
+        share_after = momentum.effective_weight / after_total
+        assert share_after > share_before * 1.4
+
+    def test_a_single_member_group_is_untouched(self) -> None:
+        from tradingbot.analysis.confluence import apply_correlation_decay
+
+        items = apply_correlation_decay([
+            self._ev("trend_alignment", -1.0, 1.8),
+            self._ev("volume", -0.2, 0.8),
+        ])
+        assert all(i.correlation_discount == 1.0 for i in items)
+
+    def test_empty_checks_are_not_discounted(self) -> None:
+        """The distinction that keeps this change measurable.
+
+        A check that found nothing reports a contribution of ~0 at full
+        weight. Discounting those removes DILUTION, not duplication - a
+        different intervention, which over 378 journalled signals raised
+        conviction and turned 40 FLAT signals into SHORT. Isolating it cut
+        that to 19.
+        """
+        from tradingbot.analysis.confluence import apply_correlation_decay
+
+        items = apply_correlation_decay([
+            self._ev("momentum", 0.4, 1.0),
+            self._ev("mean_reversion", 0.0, 0.6),   # "unavailable"
+            self._ev("divergence", 0.0, 0.9),       # "no divergence"
+        ])
+        by_name = {i.name: i for i in items}
+        assert by_name["momentum"].correlation_discount == 1.0
+        assert by_name["mean_reversion"].correlation_discount == 1.0
+        assert by_name["divergence"].correlation_discount == 1.0
+
+    def test_decay_cannot_reverse_a_direction(self) -> None:
+        """Monotonic: an extra confirmation never argues the other way.
+
+        Verified against the journal too - of 378 re-scored signals, every
+        change was a FLAT boundary crossing and none flipped long to short.
+        """
+        from tradingbot.analysis.confluence import apply_correlation_decay
+
+        for sign in (1.0, -1.0):
+            raw = [
+                self._ev("trend_alignment", sign * 1.0, 1.8),
+                self._ev("higher_timeframe", sign * 1.0, 1.6),
+                self._ev("supertrend", sign * 1.0, 1.0),
+                self._ev("volume", sign * 0.2, 0.8),
+            ]
+            before = self._score(raw)
+            after = self._score(apply_correlation_decay(raw))
+            assert before * after > 0, "decay changed the sign of the score"
+
+    def test_ranking_is_independent_of_call_order(self) -> None:
+        """Otherwise adding a check silently re-ranks the existing ones."""
+        from tradingbot.analysis.confluence import apply_correlation_decay
+
+        items = [
+            self._ev("supertrend", -1.0, 1.0),
+            self._ev("trend_alignment", -1.0, 1.8),
+            self._ev("higher_timeframe", -1.0, 1.6),
+        ]
+        forward = {i.name: i.correlation_discount
+                   for i in apply_correlation_decay(items)}
+        backward = {i.name: i.correlation_discount
+                    for i in apply_correlation_decay(list(reversed(items)))}
+        assert forward == backward
+
+
+class TestRegimeAnchorIsNotScoredAgainstItself:
+    """For BTC, the regime factor and the trend factor are the same series.
+
+    Not merely correlated - identical. Group decay assumes each member carries
+    some new information, so it cannot express this; the factor has to be
+    dropped.
+    """
+
+    def _engine(self):
+        from tradingbot.analysis.confluence import ConfluenceEngine
+
+        return ConfluenceEngine()
+
+    def _regime(self):
+        from tradingbot.analysis.regime import MarketRegime, RegimeState
+
+        return MarketRegime(
+            state=RegimeState.RISK_OFF,
+            btc_trend=Trend.STRONG_DOWN,
+            btc_rsi=41.0,
+            btc_atr_pct=4.6,
+            eth_btc_trend=None,
+            btc_above_200ema=False,
+            alt_breadth=1.0,
+        )
+
+    def test_the_anchor_scores_regime_at_zero_weight(self) -> None:
+        verdict = self._engine()._score_regime(
+            self._regime(), False, is_regime_anchor=True
+        )
+        assert verdict.weight == 0.0
+        assert verdict.weighted == 0.0
+        # Recorded rather than dropped, so the journal shows the decision.
+        assert "regime anchor" in verdict.reason
+
+    def test_a_non_anchor_still_scores_the_regime(self) -> None:
+        verdict = self._engine()._score_regime(
+            self._regime(), True, is_regime_anchor=False
+        )
+        assert verdict.weight > 0
+        assert verdict.contribution < 0  # risk_off is bearish
+
+    def test_the_pipeline_marks_btc_as_the_anchor(self) -> None:
+        """A rename of the symbol must not silently re-enable double counting."""
+        import inspect
+
+        from tradingbot.analysis import pipeline
+
+        source = inspect.getsource(pipeline)
+        assert "is_regime_anchor=" in source
+        assert 'startswith("BTC")' in source

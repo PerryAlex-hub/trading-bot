@@ -57,10 +57,25 @@ class Evidence:
     contribution: float
     weight: float
     reason: str
+    # Set by `apply_correlation_decay`. 1.0 means this observation counted at
+    # its full prior; below that, something already in the score was measuring
+    # the same thing. Kept as a separate field rather than folded into
+    # `weight` so the journal shows both the prior and what it was discounted
+    # to, and a tuning decision can be told apart from a correlation one.
+    correlation_discount: float = 1.0
+
+    @property
+    def effective_weight(self) -> float:
+        return self.weight * self.correlation_discount
+
+    @property
+    def group(self) -> str:
+        """Which family of evidence this belongs to, for decay purposes."""
+        return CORRELATION_GROUPS.get(self.name, self.name)
 
     @property
     def weighted(self) -> float:
-        return self.contribution * self.weight
+        return self.contribution * self.effective_weight
 
 
 @dataclass(frozen=True)
@@ -120,8 +135,11 @@ class ConfluenceResult:
             "evidence": [
                 {
                     "name": item.name,
+                    "group": item.group,
                     "contribution": round(item.contribution, 4),
                     "weight": item.weight,
+                    "correlation_discount": round(item.correlation_discount, 4),
+                    "effective_weight": round(item.effective_weight, 4),
                     "weighted": round(item.weighted, 4),
                     "reason": item.reason,
                 }
@@ -148,6 +166,105 @@ WEIGHTS: dict[str, float] = {
     "volatility": 0.6,
     "mean_reversion": 0.6,
 }
+
+
+# Which observations are measuring the same underlying thing.
+#
+# Added after the review layer pointed out that 5.45 of 7.17 total weight on a
+# real BTCUSDT signal - 76% - rested on one observation: trend_alignment (EMA
+# stack + ADX), higher_timeframe, structure (the swing sequence) and supertrend
+# are four ways of asking "which way is this series trending", and they cannot
+# disagree. Counted independently they drown out everything that is genuinely
+# separate. The engine's docstring warned about the inverse problem - four weak
+# confirmations outweighing one strong objection - and nobody checked this
+# direction.
+#
+# Scores are a weighted MEAN, so repetition does not inflate the magnitude
+# directly; what it does is inflate the denominator with correlated weight and
+# so shrink the share belonging to independent evidence. A momentum reading
+# worth 1.0 against 6.4 of trend weight has 13% of the vote; against a
+# decayed 3.2 it has 24%. The point of this is to let dissenting evidence be
+# heard, not to change the direction when everything really does agree.
+#
+# Anything not listed here is its own group and is never discounted.
+CORRELATION_GROUPS: dict[str, str] = {
+    # One series, one question, four instruments.
+    "trend_alignment": "trend",
+    "higher_timeframe": "trend",
+    "structure": "trend",
+    "supertrend": "trend",
+    # Oscillators on the same closes.
+    "momentum": "oscillator",
+    "mean_reversion": "oscillator",
+    "divergence": "oscillator",
+    # Shape-reading, chart and candle.
+    "chart_pattern": "pattern",
+    "candlestick": "pattern",
+}
+
+# Each additional observation in a group counts for half the previous one.
+# Chosen rather than fitted: 0.5 keeps the strongest member at its full prior,
+# gives a genuine second confirmation real weight, and makes the fourth
+# near-irrelevant, which matches how much new information each actually adds.
+CORRELATION_DECAY = 0.5
+
+
+# A check that found nothing still reports, with a contribution of ~0 and its
+# full weight - "no divergence", "mean reversion unavailable". That dilution is
+# deliberate elsewhere in the engine and is NOT what this function is for.
+INFORMATIVE_CONTRIBUTION = 0.02
+
+
+def apply_correlation_decay(
+    evidence: list[Evidence], *, decay: float = CORRELATION_DECAY
+) -> list[Evidence]:
+    """Discount observations that repeat one already counted.
+
+    Within each group, the INFORMATIVE members are ranked by the absolute
+    weight they would carry, and the k-th keeps `decay ** k` of its prior.
+    Ranking by weight rather than by the order checks happen to run keeps the
+    result independent of call order - otherwise adding a check would silently
+    re-rank the others.
+
+    Members that found nothing are left alone, and that exclusion is the whole
+    reason this function is careful. Measured over 378 journalled signals, a
+    first version that decayed them too raised average conviction and turned
+    40 FLAT signals into SHORT - because `mean_reversion` reports neutral 59
+    times in 60 and `divergence` 17 in 53, so discounting them removed
+    dilution rather than duplication. That is a real question about whether
+    empty checks belong in the denominator, but it is a different question,
+    and shipping both at once would have made the effect of either
+    unmeasurable.
+
+    Monotonic by construction: an extra confirmation can only move the score
+    in its own direction, never reverse it, so this cannot turn agreement into
+    disagreement.
+    """
+    by_group: dict[str, list[int]] = {}
+    for index, item in enumerate(evidence):
+        if abs(item.contribution) < INFORMATIVE_CONTRIBUTION:
+            continue
+        by_group.setdefault(item.group, []).append(index)
+
+    discounts = [1.0] * len(evidence)
+    for indexes in by_group.values():
+        if len(indexes) < 2:
+            continue
+        ranked = sorted(indexes, key=lambda i: abs(evidence[i].weighted), reverse=True)
+        for rank, index in enumerate(ranked):
+            discounts[index] = decay**rank
+
+    return [
+        item if discounts[i] == 1.0
+        else Evidence(
+            name=item.name,
+            contribution=item.contribution,
+            weight=item.weight,
+            reason=item.reason,
+            correlation_discount=discounts[i],
+        )
+        for i, item in enumerate(evidence)
+    ]
 
 
 @dataclass
@@ -178,6 +295,7 @@ class ConfluenceEngine:
         higher_structure: StructureState | None = None,
         lower_structure: StructureState | None = None,
         is_satellite: bool = False,
+        is_regime_anchor: bool = False,
     ) -> ConfluenceResult:
         if frame.empty or len(frame) < 30:
             return ConfluenceResult(
@@ -213,12 +331,18 @@ class ConfluenceEngine:
             evidence.append(self._score_divergence(divergences))
 
         evidence.append(self._score_levels(levels, price, atr_value))
-        evidence.append(self._score_regime(regime, is_satellite))
+        evidence.append(
+            self._score_regime(regime, is_satellite, is_regime_anchor=is_regime_anchor)
+        )
         evidence.append(self._score_mean_reversion(frame, structure))
 
+        # Discount repeated observations before averaging, so correlated
+        # evidence cannot crowd independent evidence out of the denominator.
+        evidence = apply_correlation_decay(evidence)
+
         # Weighted mean, so the scale is independent of how many checks ran.
-        scored = [item for item in evidence if item.weight > 0]
-        total_weight = sum(item.weight for item in scored)
+        scored = [item for item in evidence if item.effective_weight > 0]
+        total_weight = sum(item.effective_weight for item in scored)
         score = (
             sum(item.weighted for item in scored) / total_weight
             if total_weight > 0
@@ -557,8 +681,31 @@ class ConfluenceEngine:
             "levels: " + ", ".join(parts),
         )
 
-    def _score_regime(self, regime: MarketRegime, is_satellite: bool) -> Evidence:
-        """Market backdrop, weighted harder for satellite names."""
+    def _score_regime(
+        self,
+        regime: MarketRegime,
+        is_satellite: bool,
+        *,
+        is_regime_anchor: bool = False,
+    ) -> Evidence:
+        """Market backdrop, weighted harder for satellite names.
+
+        Zero weight for the anchor itself. The regime is read from BTC, so for
+        BTCUSDT this factor and the trend factor are the same series measured
+        twice - not merely correlated, identical - and group decay cannot
+        express that, because decay assumes each member carries at least some
+        new information. Recorded with weight 0 and a reason rather than
+        dropped, so the journal shows the decision instead of a gap.
+        """
+        if is_regime_anchor:
+            return Evidence(
+                "regime",
+                0.0,
+                0.0,
+                "regime not scored: this symbol IS the regime anchor, so it "
+                "would count its own trend twice",
+            )
+
         base = {
             RegimeState.RISK_ON: 0.6,
             RegimeState.NEUTRAL: 0.0,

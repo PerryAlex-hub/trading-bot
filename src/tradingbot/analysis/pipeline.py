@@ -153,6 +153,9 @@ def analyse_symbol(
         divergences=divergences,
         higher_structure=higher_structure,
         is_satellite=data.tier in (Tier.SATELLITE, Tier.PAPER),
+        # The regime is read from BTC, so for BTC the regime factor and
+        # the trend factor are the same series twice.
+        is_regime_anchor=data.symbol.upper().startswith("BTC"),
     )
 
     return build_snapshot(
