@@ -45,6 +45,24 @@ symbols:
     tier: satellite
     notes: "High beta, deep book, years of history."
 
+  # Added 2026-12-06 from measured volume. Only 23 pairs on Binance clear the
+  # 15M floor at all in this market, and these two were the best of them on
+  # liquidity AND on having a driver of their own - another L1 (NEAR, SUI,
+  # LINK all qualified on volume) would mostly duplicate SOL's exposure, which
+  # is dilution rather than diversification under a beta cap.
+  #
+  # BNB: 100M USD over 690,809 trades. Exchange-token cashflow rather than L1
+  # narrative, and the lowest-beta non-BTC name available here.
+  - symbol: BNBUSDT
+    tier: satellite
+    notes: "Exchange token: distinct driver, lower beta than the L1s."
+
+  # ZEC: 182M USD over 746,186 trades - more volume than XRP right now, on a
+  # privacy narrative that moves on its own news rather than on BTC beta.
+  - symbol: ZECUSDT
+    tier: satellite
+    notes: "Privacy narrative; decorrelates from the L1 complex."
+
 # Context-only feeds. Never traded, never sized.
 context:
   - symbol: ETHUSDT

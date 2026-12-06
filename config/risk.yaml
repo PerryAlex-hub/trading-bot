@@ -61,6 +61,8 @@ portfolio:
     ETHUSDT: 1.1
     SOLUSDT: 1.5
     XRPUSDT: 1.0
+    BNBUSDT: 1.2
+    ZECUSDT: 1.5
     DOGEUSDT: 1.8
     PEPEUSDT: 2.0
     default: 2.0
