@@ -11,7 +11,7 @@ from tradingbot.analysis import levels as L
 from tradingbot.analysis import patterns as P
 from tradingbot.analysis import structure as S
 from tradingbot.analysis.frame import check_health
-from tradingbot.models import Trend
+from tradingbot.models import Side, Trend
 
 from .conftest import make_frame, path_frame, ramp
 
@@ -370,3 +370,86 @@ class TestSatelliteLongPermission:
     def test_unknown_breadth_does_not_block_on_its_own(self) -> None:
         """A fresh database should not look like a BTC-only market."""
         assert self._regime(alt_breadth=None).allows_satellite_longs is True
+
+
+class TestDirectionalSymmetry:
+    """The engine must be able to go LONG, not only SHORT.
+
+    Prompted by a real observation: 364 journalled signals, 108 directional,
+    and every single one SHORT. That looked like a sign error or a structural
+    bias in the scoring.
+
+    It was neither. BTC fell from roughly 63,000 to 42,000 over the period
+    with the regime continuously risk_off / strong_down / below the 200 EMA,
+    so a system that never went long was reading the market correctly - and
+    the four closed trades returned +6.34R, so it was reading it profitably.
+
+    But "we checked once by hand" is not an answer that survives a refactor.
+    These tests put synthetic trends through the real pipeline, so a future
+    change that quietly makes longs unreachable fails here instead of being
+    discovered after months of one-sided signals.
+    """
+
+    def _trend(self, n: int, start: float, drift: float, vol: float, seed: int):
+        import numpy as np
+        import pandas as pd
+
+        rng = np.random.default_rng(seed)
+        close = start * np.exp(np.cumsum(rng.normal(drift, vol, n)))
+        index = pd.date_range("2026-01-01", periods=n, freq="4h", tz="UTC")
+        return pd.DataFrame(
+            {
+                "open": close,
+                "high": close * (1 + np.abs(rng.normal(0, vol / 3, n))),
+                "low": close * (1 - np.abs(rng.normal(0, vol / 3, n))),
+                "close": close,
+                "volume": 1000.0,
+            },
+            index=index,
+        )
+
+    def _analyse(self, drift: float):
+        from tradingbot.analysis.pipeline import SymbolData, analyse_universe
+        from tradingbot.models import Tier, Timeframe
+
+        btc = self._trend(500, 30000, drift, 0.010, 1)
+        eth = self._trend(500, 1500, drift, 0.012, 3)
+        payloads = [
+            SymbolData(
+                symbol="BTCUSDT",
+                tier=Tier.CORE,
+                frames={"4h": btc, "1d": btc.iloc[::6]},
+                btc_frame=btc,
+                eth_frame=eth,
+            )
+        ]
+        snapshots, _ = analyse_universe(payloads, primary=Timeframe.H4)
+        return snapshots[0]
+
+    def test_a_sustained_uptrend_produces_a_long(self) -> None:
+        """The test that would have settled the question immediately."""
+        snapshot = self._analyse(drift=0.004)
+        assert snapshot.side is Side.LONG, (
+            f"an uptrend scored {snapshot.score:+.3f} -> {snapshot.side.value}. "
+            "The engine can no longer go long, which would make every future "
+            "signal a short regardless of the market."
+        )
+        assert snapshot.score > 0
+
+    def test_a_sustained_downtrend_produces_a_short(self) -> None:
+        snapshot = self._analyse(drift=-0.004)
+        assert snapshot.side is Side.SHORT
+        assert snapshot.score < 0
+
+    def test_the_regime_responds_to_direction(self) -> None:
+        """Regime must be a signal, not a constant.
+
+        If it reported the same state in both directions it would be a fixed
+        thumb on the scale rather than context, and the persistent risk_off of
+        late 2026 would be indistinguishable from a bug.
+        """
+        up = self._analyse(drift=0.004).regime
+        down = self._analyse(drift=-0.004).regime
+        assert up.state is not down.state
+        assert up.btc_trend.is_up
+        assert not down.btc_trend.is_up
