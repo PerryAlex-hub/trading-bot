@@ -91,8 +91,14 @@ class _FakeSnapshot:
                     "chart_pattern: falling_wedge (bullish, confidence 0.65) (+0.85)",
                 )
 
-        class Indicators:
-            rsi, adx, atr_pct = 48.0, 46.0, 2.34
+        from tradingbot.analysis.snapshot import IndicatorReadings
+
+        # The REAL dataclass, not a stand-in. An earlier fake exposed .rsi and
+        # .adx, which this type does not have, so the suite passed green while
+        # every live review raised AttributeError.
+        indicators = IndicatorReadings(
+            close=60000.0, rsi_14=48.0, adx_14=46.0, atr_pct=2.34
+        )
 
         class Structure:
             trend = Trend.STRONG_DOWN
@@ -111,7 +117,7 @@ class _FakeSnapshot:
         self.bar_time = dt.datetime(2026, 12, 6, 8, tzinfo=dt.UTC)
         self.price = 60000.0
         self.confluence = Confluence()
-        self.indicators = Indicators()
+        self.indicators = indicators
         self.structure = Structure()
         self.levels = Levels()
         self.regime = MarketRegime(
@@ -307,3 +313,85 @@ class TestRequestShape:
             settings=settings,
         )
         assert verdict is REVIEW_DISABLED
+
+
+class TestPromptAgainstRealTypes:
+    """Build the prompt from the real dataclasses.
+
+    The bug this class exists for: the prompt read `indicators.rsi`, the real
+    IndicatorReadings exposes `rsi_14`, and the fake in the tests above had
+    `.rsi`. So the suite was green while every live review raised
+    AttributeError - and because the prompt was built outside the try block,
+    that failure took the whole review down instead of degrading to "no
+    review". A fake that is more convenient than the real type is not a test.
+    """
+
+    def test_real_indicator_readings_render(self) -> None:
+        from tradingbot.analysis.snapshot import IndicatorReadings
+
+        snapshot = _FakeSnapshot()
+        snapshot.indicators = IndicatorReadings(
+            close=60000.0, rsi_14=41.0, adx_14=53.0, atr_pct=4.61
+        )
+        prompt = build_review_prompt(
+            snapshot=snapshot, setup=setup_fixture(), size=size_fixture()
+        )
+        assert "RSI 41.0" in prompt
+        assert "ADX 53.0" in prompt
+        assert "ATR 4.6%" in prompt
+        assert "RSI n/a" not in prompt
+
+    def test_missing_indicators_degrade_to_n_a(self) -> None:
+        """A short series genuinely has no ADX; that must not raise."""
+        from tradingbot.analysis.snapshot import IndicatorReadings
+
+        snapshot = _FakeSnapshot()
+        snapshot.indicators = IndicatorReadings(close=60000.0)
+        prompt = build_review_prompt(
+            snapshot=snapshot, setup=setup_fixture(), size=size_fixture()
+        )
+        assert "RSI n/a" in prompt
+
+    def test_a_renamed_indicator_field_degrades_to_n_a(self) -> None:
+        """Two layers of defence, and this is the first.
+
+        `_read` tries the known names and falls back to None, so a rename
+        shows up as one "n/a" in the prompt rather than as a failed review.
+        """
+
+        class Hostile:
+            def __getattr__(self, name):
+                raise AttributeError(name)
+
+        snapshot = _FakeSnapshot()
+        snapshot.indicators = Hostile()
+        verdict = reviewer(
+            _Response('{"stance":"concur","rationale":"ok","concerns":[],"confidence":1}')
+        ).review(snapshot=snapshot, setup=setup_fixture(), size=size_fixture())
+
+        assert verdict.available is True
+        assert verdict.stance is Stance.CONCUR
+
+    def test_an_unguarded_raise_is_caught_rather_than_escaping(self) -> None:
+        """The second layer: the prompt is built inside the try.
+
+        It reads a dozen attributes off three objects, so it is exactly the
+        code that breaks after a refactor. Built outside the try - as it
+        originally was - one AttributeError failed every approved signal.
+        """
+
+        class Exploding:
+            def top_reasons(self, count: int = 5):
+                raise RuntimeError("confluence shape changed")
+
+            score = -0.4
+
+        snapshot = _FakeSnapshot()
+        snapshot.confluence = Exploding()
+        verdict = reviewer(
+            _Response('{"stance":"concur","rationale":"ok","concerns":[],"confidence":1}')
+        ).review(snapshot=snapshot, setup=setup_fixture(), size=size_fixture())
+
+        assert verdict.available is False
+        assert verdict.blocks is False
+        assert "RuntimeError" in (verdict.error or "")

@@ -209,11 +209,10 @@ class SignalReviewer:
         if not self.enabled:
             return REVIEW_DISABLED
 
-        prompt = build_review_prompt(
-            snapshot=snapshot, setup=setup, size=size, gate_warnings=gate_warnings
-        )
-
         try:
+            prompt = build_review_prompt(
+                snapshot=snapshot, setup=setup, size=size, gate_warnings=gate_warnings
+            )
             response = self._anthropic().messages.create(
                 model=self.model,
                 max_tokens=self.max_tokens,
@@ -338,8 +337,9 @@ def build_review_prompt(
     lines += [
         "",
         "INDICATORS",
-        f"  RSI {_fmt(indicators.rsi)} | ADX {_fmt(indicators.adx)} | "
-        f"ATR {_fmt(indicators.atr_pct)}%",
+        f"  RSI {_fmt(_read(indicators, 'rsi_14', 'rsi'))} | "
+        f"ADX {_fmt(_read(indicators, 'adx_14', 'adx'))} | "
+        f"ATR {_fmt(_read(indicators, 'atr_pct'))}%",
         "",
         "STRUCTURE",
         f"  trend {snapshot.structure.trend.value}",
@@ -385,6 +385,22 @@ def build_review_prompt(
         "schema. Default to concur.",
     ]
     return "\n".join(lines)
+
+
+def _read(source: Any, *names: str) -> float | None:
+    """First attribute that exists, or None.
+
+    Indicator fields are suffixed with their period (`rsi_14`, `adx_14`), and
+    reading `rsi` instead raised an AttributeError that took the entire review
+    down - every approved signal failing, because the prompt was built before
+    the try block. The names are listed explicitly rather than guessed so a
+    rename shows up as "n/a" in one line of a prompt instead of as an outage.
+    """
+    for name in names:
+        value = getattr(source, name, None)
+        if value is not None:
+            return value
+    return None
 
 
 def _fmt(value: float | None) -> str:

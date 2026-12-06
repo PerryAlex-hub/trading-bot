@@ -676,8 +676,10 @@ class _ReplaySnapshot:
                 return tuple(str(item) for item in top[:count])
 
         class _Indicators:
-            rsi = indicators.get("rsi")
-            adx = indicators.get("adx")
+            # Same field names as the real IndicatorReadings, so the replay
+            # cannot silently diverge from the live path again.
+            rsi_14 = indicators.get("rsi_14")
+            adx_14 = indicators.get("adx_14")
             atr_pct = indicators.get("atr_pct")
 
         class _Structure:
