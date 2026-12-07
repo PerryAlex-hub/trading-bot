@@ -395,6 +395,10 @@ def summarise(result: BacktestResult) -> dict[str, object]:
         "max_drawdown_r": round(float(_max_drawdown_r(r_values)), 3),
         "longest_losing_streak": _longest_losing_streak(filled),
         "outcomes": _outcome_counts(result),
+        # Where the return actually comes from. The counts alone hide this:
+        # a strategy whose R is carried by TIMEOUTS is not being paid by its
+        # entry and exit design, it is being paid by drift while it holds.
+        "r_by_outcome": _r_by_outcome(result),
         "never_filled": sum(
             1 for t in result.trades if t.outcome is TradeOutcome.NEVER_FILLED
         ),
@@ -538,6 +542,31 @@ def _longest_losing_streak(trades: list[SimulatedTrade]) -> int:
         else:
             current = 0
     return longest
+
+
+def _r_by_outcome(result: BacktestResult) -> dict[str, dict[str, float]]:
+    """Total and mean R per exit reason.
+
+    Added because a first run showed 88 of 149 trades timing out, and the
+    headline R cannot say whether those carried the result or merely diluted
+    it. If the designed mechanic (target versus stop) is net negative and the
+    timeouts are what pay, then the strategy's edge is holding direction in a
+    trend rather than anything about its levels - which is a different
+    strategy from the one on the ticket.
+    """
+    buckets: dict[str, list[Decimal]] = {}
+    for trade in result.trades:
+        if not trade.resolved or trade.r_multiple is None:
+            continue
+        buckets.setdefault(trade.outcome.value, []).append(trade.r_multiple)
+    return {
+        name: {
+            "trades": len(values),
+            "total_r": round(float(sum(values)), 3),
+            "mean_r": round(float(sum(values) / len(values)), 4),
+        }
+        for name, values in sorted(buckets.items())
+    }
 
 
 def _outcome_counts(result: BacktestResult) -> dict[str, int]:

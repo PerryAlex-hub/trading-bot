@@ -482,6 +482,13 @@ def backtest(
 
     if stats.get("outcomes"):
         console.print(f"[dim]outcomes: {stats['outcomes']}[/dim]")
+    if stats.get("r_by_outcome"):
+        console.print("\n[bold]Where the R comes from[/bold]")
+        for name, data in stats["r_by_outcome"].items():  # type: ignore[union-attr]
+            console.print(
+                f"  {name:<12} {data['trades']:>4} trades  "
+                f"total {data['total_r']:>8.2f}R  mean {data['mean_r']:>+7.3f}R"
+            )
     if stats.get("top_vetoes"):
         console.print("\n[bold]Most common vetoes[/bold]")
         for rule, count in stats["top_vetoes"]:  # type: ignore[union-attr]
