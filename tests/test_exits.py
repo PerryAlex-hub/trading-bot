@@ -23,17 +23,30 @@ def bar(high, low, close=None) -> Bar:
                Decimal(str(close if close is not None else low)))
 
 
+# The breakeven and trail rules are OFF in the shipped config - measured
+# worse on both halves of a train/holdout split. They remain implemented and
+# tested, because the finding was about these thresholds on this data, not
+# about the mechanics being unsound, and a threshold below 1R is the next
+# version worth testing.
+ACTIVE = ExitPolicy(
+    breakeven_at_r=Decimal("1.0"),
+    trail_start_r=Decimal("1.5"),
+    trail_distance_r=Decimal("1.0"),
+    target_r=None,
+)
+
+
 def long_exit(bars, policy=None, entry="100", stop="98"):
     return resolve_exit(
         side=Side.LONG, entry=Decimal(entry), initial_stop=Decimal(stop),
-        bars=bars, policy=policy,
+        bars=bars, policy=policy or ACTIVE,
     )
 
 
 def short_exit(bars, policy=None, entry="100", stop="102"):
     return resolve_exit(
         side=Side.SHORT, entry=Decimal(entry), initial_stop=Decimal(stop),
-        bars=bars, policy=policy,
+        bars=bars, policy=policy or ACTIVE,
     )
 
 
@@ -188,9 +201,45 @@ class TestTimeout:
         assert policy.max_hold_bars == 30   # 120 hours of 4h bars
 
 
-class TestTargetIsOptionalAndOffByDefault:
-    def test_no_target_by_default(self) -> None:
-        assert ExitPolicy().target_r is None
+class TestShippedDefaultsMatchTheMeasurement:
+    """The defaults are a measured result and must not drift back.
+
+    Breakeven and trailing both lost on train AND holdout: holdout expectancy
+    +0.0519R -> -0.0916R. Turning either back on by default would silently
+    re-apply a rejected hypothesis.
+    """
+
+    def test_breakeven_and_trail_are_off_by_default(self) -> None:
+        policy = ExitPolicy()
+        assert policy.breakeven_at_r is None
+        assert policy.trail_start_r is None
+
+    def test_the_config_agrees_with_the_defaults(self) -> None:
+        """risk.yaml saying `null` while the policy ran the rule anyway was a
+        real bug: an `or` fallback turned every configured null back on."""
+        from tradingbot.config import load_risk
+        from tradingbot.models import Timeframe
+
+        policy = ExitPolicy.from_config(load_risk(), bar_seconds=Timeframe.H4.seconds)
+        assert policy.breakeven_at_r is None
+        assert policy.trail_start_r is None
+        assert policy.target_r == Decimal("2.5")
+
+    def test_an_explicit_target_price_beats_the_ratio(self) -> None:
+        """The live path passes build_setup's structural target, and swapping
+        that for a flat multiple of R would be a strategy change."""
+        decision = resolve_exit(
+            side=Side.LONG, entry=Decimal("100"), initial_stop=Decimal("98"),
+            bars=[bar(103.5, 100)],
+            policy=ExitPolicy(target_r=Decimal("10")),  # ignored
+            target=Decimal("103"),
+        )
+        assert decision is not None
+        assert decision.reason is ExitReason.TARGET
+        assert decision.price == Decimal("103")
+
+    def test_no_target_when_the_policy_disables_it(self) -> None:
+        assert ACTIVE.target_r is None
 
     def test_a_target_still_works_when_set(self) -> None:
         policy = ExitPolicy(target_r=Decimal("2.0"))

@@ -35,6 +35,32 @@ per_trade:
   # position slots and 14-day holds, the book sat full almost permanently and
   # 44 signals in a week were refused on portfolio.max_open_positions alone.
   max_hold_hours: 120
+  # Exit mechanics. Both the breakeven move and the trailing stop are OFF,
+  # and that is a measured result rather than an omission.
+  #
+  # Tested on the first three walk-forward windows and scored once on the
+  # held-out fourth. Holdout expectancy went from +0.0519R to -0.0916R, and
+  # train from -0.0820R to -0.1959R - worse on both halves, so the hypothesis
+  # is rejected.
+  #
+  # Why, from the counts rather than from theory:
+  #   breakeven fired 1 time in 35 trades. Losers reach the stop without ever
+  #   first earning 1R, so the rule almost never gets a chance; stops went
+  #   10 -> 11 with an unchanged -1.06R mean.
+  #   the trail cost 3.79R on the holdout alone. It closed 6 trades at
+  #   +1.062R mean that the clock would have held longer, turning 22 timeouts
+  #   worth +7.59R into 17 worth +2.25R. A 1R trail sits inside the ordinary
+  #   retracement of a 4h crypto trend, so it exits mid-move.
+  #
+  # The finding that survived: the exit that works is to hold the direction
+  # and let the clock close it. Every mechanic tried so far that interrupts
+  # the hold has cost money. A breakeven threshold BELOW 1R is the next
+  # version worth testing, since that is where the losers actually turn.
+  exits:
+    breakeven_at_r: null
+    trail_start_r: null
+    trail_distance_r: 1.0
+    target_r: 2.5
   stop:
     method: atr
     atr_period: 14

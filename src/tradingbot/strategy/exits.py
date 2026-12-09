@@ -62,23 +62,41 @@ class ExitReason(str, Enum):
 class ExitPolicy:
     """The rules, as numbers. Priors, not fitted values.
 
-    `breakeven_at_r` and `trail_start_r` are deliberately round. They were
-    chosen from the shape of the result above - attack the 1R loss, stop
-    capping winners - and NOT searched for on the same 149 trades that
-    produced that result, which would be fitting noise and would read as an
-    improvement either way.
+    The breakeven and trail rules were built from the measurement above,
+    tested against it, and REJECTED by it - both are off. Their thresholds
+    were deliberately round and never searched for on the same trades that
+    produced the finding, which is why the negative result is worth something:
+    a fitted version would have looked like an improvement.
+
+    What survived is the finding itself. The exit that works is to hold the
+    direction and let the clock close it; every mechanic tried so far that
+    interrupts the hold has cost money.
     """
 
-    # Move the stop to entry once the trade has earned this much.
-    breakeven_at_r: Decimal = Decimal("1.0")
-    # Begin trailing once it has earned this much.
-    trail_start_r: Decimal = Decimal("1.5")
-    # Trail this far behind the best price seen, in units of initial risk.
+    # OFF by default, and that is a measured decision rather than caution.
+    #
+    # The hypothesis was that moving the stop to entry at +1R would recover
+    # much of the -51R the stops cost. It was tested on the first three
+    # walk-forward windows and scored once on the held-out fourth, and it lost
+    # on both: holdout expectancy went from +0.0519R to -0.0916R. The reason is
+    # visible in the counts - breakeven fired once in 35 trades, because losers
+    # reach the stop without ever first earning 1R, so the rule almost never
+    # gets the chance to help. Stops were essentially unchanged, 10 against 11.
+    #
+    # Set to a finite value to re-test; a threshold under 1R is the version
+    # worth trying, since that is where the losers actually turn.
+    breakeven_at_r: Decimal | None = None
+    # OFF by default, measured. Trailing 1R behind the best price cost 3.79R
+    # on the holdout alone: it closed 6 trades at +1.062R mean that the clock
+    # would have carried to +0.345R x longer holds, converting 22 timeouts
+    # worth +7.59R into 17 worth +2.25R. A 1R trail is inside the ordinary
+    # retracement of a 4h crypto trend, so it exits mid-move.
+    trail_start_r: Decimal | None = None
     trail_distance_r: Decimal = Decimal("1.0")
-    # A fixed target, or None to let the trail and the clock decide. None is
-    # the default because the fixed target was reached under 9% of the time
-    # while capping the winners that paid for everything.
-    target_r: Decimal | None = None
+    # Fallback only, in R, used when no explicit target price is supplied.
+    # The live path passes the structural target from `build_setup`, which is
+    # what the measured configuration used.
+    target_r: Decimal | None = Decimal("2.5")
     # Bars before the position is closed at the market.
     max_hold_bars: int = 30
 
@@ -91,16 +109,22 @@ class ExitPolicy:
         exits = risk_config.get("per_trade", "exits", default={}) or {}
 
         def decimal_or_none(key: str, default: str | None) -> Decimal | None:
+            """`null` in YAML means OFF and must survive as None.
+
+            An `or Decimal(...)` fallback on the result silently turned every
+            configured null back into its default, so risk.yaml said the trail
+            was off while the policy had it on - the config lying about the
+            behaviour, which is worse than the behaviour being wrong.
+            """
             value = exits.get(key, default)
             return None if value is None else Decimal(str(value))
 
         return cls(
-            breakeven_at_r=decimal_or_none("breakeven_at_r", "1.0") or Decimal("1.0"),
-            trail_start_r=decimal_or_none("trail_start_r", "1.5") or Decimal("1.5"),
-            trail_distance_r=(
-                decimal_or_none("trail_distance_r", "1.0") or Decimal("1.0")
-            ),
-            target_r=decimal_or_none("target_r", None),
+            breakeven_at_r=decimal_or_none("breakeven_at_r", None),
+            trail_start_r=decimal_or_none("trail_start_r", None),
+            trail_distance_r=decimal_or_none("trail_distance_r", "1.0")
+            or Decimal("1.0"),
+            target_r=decimal_or_none("target_r", "2.5"),
             max_hold_bars=max(1, round(hours * 3600 / bar_seconds)),
         )
 
@@ -130,6 +154,7 @@ def resolve_exit(
     initial_stop: Decimal,
     bars: list[Bar],
     policy: ExitPolicy | None = None,
+    target: Decimal | None = None,
 ) -> ExitDecision | None:
     """Walk bars from the fill and return the exit, or None if still open.
 
@@ -156,11 +181,16 @@ def resolve_exit(
     stop = initial_stop
     best = entry  # best price seen since entry, in the trade's favour
 
-    for index, bar in enumerate(bars, start=1):
+    # An explicit price wins over the ratio: `build_setup` derives targets
+    # from structure, and replacing that with a flat multiple of R would be a
+    # strategy change smuggled in as a refactor.
+    if target is None and policy.target_r is not None:
         target = (
             (entry + policy.target_r * risk) if long
             else (entry - policy.target_r * risk)
-        ) if policy.target_r is not None else None
+        )
+
+    for index, bar in enumerate(bars, start=1):
 
         hit_stop = bar.low <= stop if long else bar.high >= stop
         hit_target = target is not None and (
@@ -183,14 +213,14 @@ def resolve_exit(
         best = max(best, bar.high) if long else min(best, bar.low)
         earned = ((best - entry) if long else (entry - best)) / risk
 
-        if earned >= policy.trail_start_r:
+        if policy.trail_start_r is not None and earned >= policy.trail_start_r:
             trailed = (
                 best - policy.trail_distance_r * risk if long
                 else best + policy.trail_distance_r * risk
             )
             # Monotonic: a stop never moves against the trade.
             stop = max(stop, trailed) if long else min(stop, trailed)
-        elif earned >= policy.breakeven_at_r:
+        elif policy.breakeven_at_r is not None and earned >= policy.breakeven_at_r:
             stop = max(stop, entry) if long else min(stop, entry)
 
         if index >= policy.max_hold_bars:

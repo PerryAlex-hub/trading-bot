@@ -383,6 +383,8 @@ def _simulate(
         initial_stop=setup.stop,
         bars=bars,
         policy=policy,
+        # The structural target build_setup derived, not a flat multiple of R.
+        target=setup.targets[0] if setup.targets else None,
     )
     if decision is not None:
         trade.outcome = _OUTCOME_BY_REASON[decision.reason]
