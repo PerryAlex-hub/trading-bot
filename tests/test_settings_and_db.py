@@ -622,3 +622,63 @@ class TestQuoteVolume:
 
     def test_unknown_when_nothing_is_stored(self, session) -> None:
         assert CandleRepo(session).quote_volume_24h("NOPEUSDT", "4h") is None
+
+
+class TestHoldTimeoutHasOneSourceOfTruth:
+    """The live monitor and the backtester must agree on the hold.
+
+    They did not: the monitor expired positions after 14 days while the
+    backtester timed them out after 30 bars - five days. So the hold the
+    backtest measured, and whose timeouts carried the entire reported return,
+    was never the hold the bot actually took. That is the live/backtest
+    divergence class this project treats as its worst bug.
+    """
+
+    def test_risk_yaml_defines_the_hold(self) -> None:
+        from tradingbot.config import load_risk
+
+        hours = load_risk().get("per_trade", "max_hold_hours")
+        assert hours is not None, "per_trade.max_hold_hours is missing"
+        assert 24 <= float(hours) <= 336
+
+    def test_the_backtester_derives_its_bars_from_that_value(self) -> None:
+        from tradingbot.config import load_risk
+        from tradingbot.models import Timeframe
+
+        hours = float(load_risk().get("per_trade", "max_hold_hours"))
+        bars = round(hours * 3600 / Timeframe.H4.seconds)
+        # Same arithmetic run_backtest performs when max_hold_bars is None.
+        assert bars == 30
+
+    def test_the_monitor_default_matches_the_config(self) -> None:
+        """A drifting fallback is how the two diverged in the first place."""
+        from tradingbot.config import load_risk
+        from tradingbot.jobs.monitor import DEFAULT_MAX_HOLD_HOURS
+
+        assert float(load_risk().get("per_trade", "max_hold_hours")) == float(
+            DEFAULT_MAX_HOLD_HOURS
+        )
+
+    def test_the_hold_leaves_the_book_able_to_trade(self) -> None:
+        """Capacity arithmetic, which is what the user actually noticed.
+
+        Seven symbols on a 4h bar generate up to 42 evaluations a day against
+        two position slots. With a 14-day hold the book sat full almost
+        permanently: 44 signals in one week were refused on
+        portfolio.max_open_positions alone, which reads as "it keeps
+        rejecting" and is not a bug in the analysis at all.
+        """
+        from tradingbot.config import load_risk, load_universe
+
+        risk = load_risk()
+        slots = int(risk.get("portfolio", "max_open_positions", default=2))
+        hold_days = float(risk.get("per_trade", "max_hold_hours", default=120)) / 24
+        symbols = len(load_universe().tradeable())
+
+        # Rough turnover: slots freed per day against symbols wanting one.
+        turnover = slots / hold_days
+        assert turnover >= 0.3, (
+            f"{slots} slots with a {hold_days:.0f}-day hold frees only "
+            f"{turnover:.2f} slots a day for {symbols} symbols; the book will "
+            "sit full and reject nearly everything."
+        )

@@ -133,7 +133,7 @@ def run_backtest(
     primary: Timeframe = Timeframe.H4,
     start_index: int | None = None,
     max_wait_bars: int = 3,
-    max_hold_bars: int = 30,
+    max_hold_bars: int | None = None,
     equity: Decimal | None = None,
     stride: int = 1,
     on_progress: Callable[[int, int], None] | None = None,
@@ -164,6 +164,13 @@ def run_backtest(
     """
     result = BacktestResult()
     gate = RiskGate(risk_config)
+
+    # Derived from the same risk.yaml value the live monitor uses, so the
+    # replay cannot measure a hold the bot does not actually take. They
+    # disagreed before this: 30 bars here against 14 days there.
+    if max_hold_bars is None:
+        hours = float(risk_config.get("per_trade", "max_hold_hours", default=120))
+        max_hold_bars = max(1, round(hours * 3600 / primary.seconds))
     equity = equity if equity is not None else risk_config.assumed_equity
     tiers = {config.symbol: config.tier for config in universe.symbols}
 

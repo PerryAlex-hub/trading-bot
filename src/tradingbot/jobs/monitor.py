@@ -43,7 +43,11 @@ log = logging.getLogger(__name__)
 # A position whose stop and target are both never touched would otherwise hold
 # one of the two portfolio slots risk.yaml allows, forever, blocking every
 # later signal on that symbol.
-DEFAULT_MAX_HOLD_HOURS = 24 * 14
+# Fallback only. The real value lives in risk.yaml as
+# per_trade.max_hold_hours, so the monitor and the backtester cannot disagree
+# about how long a position is held - they did, 14 days against 5, which meant
+# the live hold was never the one that got measured.
+DEFAULT_MAX_HOLD_HOURS = 120
 
 # Enough 4h bars to cover the maximum hold with room to spare.
 BARS_FOR_RESOLUTION = 200
@@ -113,6 +117,13 @@ def run_monitor(
             taker_fee_pct=risk_config.decimal(
                 "costs", "assumed_taker_fee_pct", default="0.06"
             ),
+            # The same risk.yaml value the backtester derives its bar count
+            # from, so the hold that gets measured is the hold that is taken.
+            max_hold_hours=float(
+                risk_config.get(
+                    "per_trade", "max_hold_hours", default=DEFAULT_MAX_HOLD_HOURS
+                )
+            ),
         )
         _maybe_trip_breaker(result, notifier if notify else None)
 
@@ -134,6 +145,7 @@ def _resolve_positions(
     *,
     primary_timeframe: str,
     taker_fee_pct: Decimal,
+    max_hold_hours: float = DEFAULT_MAX_HOLD_HOURS,
 ) -> None:
     """Check each open paper position against the bars since it opened."""
     from ..execution.tracker import PaperTracker
@@ -169,7 +181,7 @@ def _resolve_positions(
                 # Still running. Expire it if it has gone nowhere for too long.
                 resolution = tracker.expire_stale(
                     position,
-                    max_age_hours=DEFAULT_MAX_HOLD_HOURS,
+                    max_age_hours=max_hold_hours,
                     last_price=series[-1].close,
                 )
                 if resolution is not None:

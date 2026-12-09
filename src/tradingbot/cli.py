@@ -374,7 +374,15 @@ def backtest(
     days: int = typer.Option(540, "--days", help="How much stored history to replay"),
     symbol: list[str] = typer.Option(None, "--symbol", "-s", help="Limit to these symbols"),
     max_wait: int = typer.Option(3, "--max-wait", help="Bars a limit entry may rest"),
-    max_hold: int = typer.Option(30, "--max-hold", help="Bars before a trade is timed out"),
+    max_hold: int | None = typer.Option(
+        None,
+        "--max-hold",
+        help=(
+            "Bars before a trade is timed out. Defaults to "
+            "per_trade.max_hold_hours from risk.yaml, which is what the live "
+            "monitor uses - override only to test a different hold."
+        ),
+    ),
     show_trades: int = typer.Option(10, "--show-trades", help="How many trades to list"),
     stride: int = typer.Option(
         1,

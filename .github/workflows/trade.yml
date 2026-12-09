@@ -118,7 +118,14 @@ jobs:
       # off in production even with the secret set - a repository VARIABLE
       # rather than a secret, so whether the reviewer is running is visible at
       # a glance instead of being a guess.
-      REASONING_ENABLED: ${{ vars.REASONING_ENABLED || 'false' }}
+      # Reads a VARIABLE first, then falls back to a secret of the same
+      # name. Both are accepted on purpose: the flag was once added as a
+      # secret while this line read only `vars`, so it silently resolved to
+      # 'false' and the reviewer never ran in production with the key sitting
+      # right there. A setting that can be put in the wrong drawer should not
+      # fail silently because of it.
+      REASONING_ENABLED: >-
+        ${{ vars.REASONING_ENABLED || secrets.REASONING_ENABLED || 'false' }}
       # signal_only or paper. There is no live mode: this project holds no
       # exchange credentials and contains no code that could place an order.
       # A repository VARIABLE rather than a secret, so the mode is visible.

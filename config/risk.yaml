@@ -19,6 +19,22 @@ per_trade:
   # the point is informed consent, not quietly risking 8% of the account.
   allow_min_size_override: true
   max_risk_pct_at_min_size: 2.0
+  # How long a position may be held before it is closed at the market.
+  #
+  # ONE value, read by both the live monitor and the backtester. They
+  # disagreed: the monitor expired positions after 14 days while the
+  # backtester timed them out after 30 bars (5 days), so the live hold was
+  # never the one that got measured - the exact live/backtest divergence this
+  # project treats as the worst class of bug.
+  #
+  # 120 hours is the measured one. The backtest showed timeouts carrying the
+  # entire return at +0.331R mean over 88 trades, all of them at a 5-day hold,
+  # so that is the number with evidence behind it.
+  #
+  # It also decides how often the bot can trade at all. With 7 symbols, two
+  # position slots and 14-day holds, the book sat full almost permanently and
+  # 44 signals in a week were refused on portfolio.max_open_positions alone.
+  max_hold_hours: 120
   stop:
     method: atr
     atr_period: 14
