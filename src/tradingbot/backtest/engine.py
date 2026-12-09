@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
@@ -44,6 +44,7 @@ from ..jobs.analyze import BARS_TO_LOAD
 from ..models import PositionSize, Side, Tier, Timeframe, TradeSetup
 from ..risk.gate import PortfolioState, RiskGate
 from ..risk.sizing import friction_cost
+from ..strategy.exits import Bar, ExitPolicy, ExitReason, resolve_exit
 from ..strategy.setup import build_setup
 
 log = logging.getLogger(__name__)
@@ -52,13 +53,31 @@ log = logging.getLogger(__name__)
 class TradeOutcome(str, Enum):
     TARGET = "target"
     STOP = "stop"
+    BREAKEVEN = "breakeven"      # stop had been moved to entry
+    TRAIL = "trail"              # trailing stop, closed in profit
     TIMEOUT = "timeout"          # held past max_hold_bars, closed at the close
-    AMBIGUOUS_STOP = "ambiguous" # stop and target in one bar; booked as a stop
+    AMBIGUOUS_STOP = "ambiguous" # two levels in one bar; booked as a stop
     NEVER_FILLED = "never_filled"
 
     @property
     def is_win(self) -> bool:
-        return self is TradeOutcome.TARGET
+        """Only by price, never by label.
+
+        A trail can close below entry when it was set from a breakeven move,
+        so the reason alone cannot say whether money was made - the realised
+        P&L does.
+        """
+        return self in (TradeOutcome.TARGET, TradeOutcome.TRAIL)
+
+
+_OUTCOME_BY_REASON = {
+    ExitReason.STOP: TradeOutcome.STOP,
+    ExitReason.BREAKEVEN: TradeOutcome.BREAKEVEN,
+    ExitReason.TRAIL: TradeOutcome.TRAIL,
+    ExitReason.TARGET: TradeOutcome.TARGET,
+    ExitReason.TIMEOUT: TradeOutcome.TIMEOUT,
+    ExitReason.AMBIGUOUS: TradeOutcome.AMBIGUOUS_STOP,
+}
 
 
 @dataclass
@@ -137,6 +156,7 @@ def run_backtest(
     equity: Decimal | None = None,
     stride: int = 1,
     on_progress: Callable[[int, int], None] | None = None,
+    exit_policy: ExitPolicy | None = None,
 ) -> BacktestResult:
     """Replay every decision bar in the stored history.
 
@@ -168,9 +188,15 @@ def run_backtest(
     # Derived from the same risk.yaml value the live monitor uses, so the
     # replay cannot measure a hold the bot does not actually take. They
     # disagreed before this: 30 bars here against 14 days there.
+    policy = exit_policy or ExitPolicy.from_config(
+        risk_config, bar_seconds=primary.seconds
+    )
     if max_hold_bars is None:
-        hours = float(risk_config.get("per_trade", "max_hold_hours", default=120))
-        max_hold_bars = max(1, round(hours * 3600 / primary.seconds))
+        max_hold_bars = policy.max_hold_bars
+    else:
+        # An explicit override has to reach the policy too, or the replay
+        # would hold for one number and exit on another.
+        policy = replace(policy, max_hold_bars=max_hold_bars)
     equity = equity if equity is not None else risk_config.assumed_equity
     tiers = {config.symbol: config.tier for config in universe.symbols}
 
@@ -266,6 +292,7 @@ def run_backtest(
                 max_hold_bars=max_hold_bars,
                 risk_config=risk_config,
                 reasons=tuple(snapshot.confluence.top_reasons()),
+                policy=policy,
             )
             result.trades.append(trade)
             if trade.filled:
@@ -288,6 +315,7 @@ def _simulate(
     max_hold_bars: int,
     risk_config: RiskConfig,
     reasons: tuple[str, ...],
+    policy: ExitPolicy,
 ) -> SimulatedTrade:
     """Walk forward bar by bar and resolve one setup."""
     target = setup.targets[0]
@@ -323,41 +351,44 @@ def _simulate(
 
     for position in range(decision_position + 1, last + 1):
         row = frame.iloc[position]
-        when = frame.index[position]
-        high = Decimal(str(row["high"]))
-        low = Decimal(str(row["low"]))
-
-        if fill_position is None:
-            touched = low <= setup.entry if long else high >= setup.entry
-            if not touched:
-                if position - decision_position > max_wait_bars:
-                    return trade  # expired unfilled
-                continue
+        touched = (
+            Decimal(str(row["low"])) <= setup.entry if long
+            else Decimal(str(row["high"])) >= setup.entry
+        )
+        if touched:
             fill_position = position
-            trade.fill_bar = when
+            trade.fill_bar = frame.index[position]
+            break
+        if position - decision_position > max_wait_bars:
+            return trade  # expired unfilled
 
-        stop_hit = low <= setup.stop if long else high >= setup.stop
-        target_hit = high >= target if long else low <= target
+    if fill_position is None:
+        return trade
 
-        if stop_hit and target_hit:
-            # Both inside one bar. OHLC cannot order them, so book the loss.
-            trade.outcome = TradeOutcome.AMBIGUOUS_STOP
-            trade.exit_bar, trade.exit_price = when, setup.stop
-            return trade
-        if stop_hit:
-            trade.outcome = TradeOutcome.STOP
-            trade.exit_bar, trade.exit_price = when, setup.stop
-            return trade
-        if target_hit:
-            trade.outcome = TradeOutcome.TARGET
-            trade.exit_bar, trade.exit_price = when, target
-            return trade
+    # Everything from the fill bar onward, including it: a bar that fills and
+    # then reaches the stop resolves as a stop, which is the pessimistic
+    # reading and the one the live tracker also takes.
+    tail = frame.iloc[fill_position : fill_position + max_hold_bars + 1]
+    bars = [
+        Bar(Decimal(str(r["high"])), Decimal(str(r["low"])), Decimal(str(r["close"])))
+        for _, r in tail.iterrows()
+    ]
 
-        if position - fill_position >= max_hold_bars:
-            trade.outcome = TradeOutcome.TIMEOUT
-            trade.exit_bar = when
-            trade.exit_price = Decimal(str(row["close"]))
-            return trade
+    # The SAME function the live tracker calls. Exit logic is far more than
+    # one number, and one number in two files is what previously let the
+    # measured hold differ from the hold actually taken.
+    decision = resolve_exit(
+        side=setup.side,
+        entry=setup.entry,
+        initial_stop=setup.stop,
+        bars=bars,
+        policy=policy,
+    )
+    if decision is not None:
+        trade.outcome = _OUTCOME_BY_REASON[decision.reason]
+        trade.exit_price = decision.price
+        trade.exit_bar = tail.index[min(decision.bars_held - 1, len(tail) - 1)]
+        return trade
 
     # Ran out of history while still open: deliberately left unresolved rather
     # than marked to the last close, so an unfinished trade cannot be counted

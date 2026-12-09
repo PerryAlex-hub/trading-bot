@@ -61,7 +61,16 @@ class _Size:
         self.notional = Decimal(notional)
 
 
-def simulate(bars, setup=None, *, max_wait=3, max_hold=30):
+def simulate(bars, setup=None, *, max_wait=3, max_hold=30, policy=None):
+    """Exits come from the shared ExitPolicy now, not from setup.targets.
+
+    The default policy here keeps a 2R target so these fill-model tests go on
+    testing the fill model. The live default has no fixed target - it was
+    reached 13 times in 149 trades while capping the winners - and the trail
+    is covered in test_exits.py.
+    """
+    from tradingbot.strategy.exits import ExitPolicy
+
     return _simulate(
         setup=setup or long_setup(),
         size=_Size(),
@@ -72,6 +81,12 @@ def simulate(bars, setup=None, *, max_wait=3, max_hold=30):
         max_hold_bars=max_hold,
         risk_config=load_risk(),
         reasons=(),
+        policy=policy or ExitPolicy(
+            target_r=Decimal("2.0"),
+            breakeven_at_r=Decimal("99"),   # off, so the fill model is isolated
+            trail_start_r=Decimal("99"),
+            max_hold_bars=max_hold,
+        ),
     )
 
 
