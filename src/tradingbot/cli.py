@@ -794,7 +794,7 @@ def close_paper(
             raise typer.Abort()
 
         resolution = PaperTracker(session=session).expire_stale(
-            position, max_age_hours=0, last_price=last
+            position, max_age_hours=0, last_price=last, reason=reason
         )
 
     if resolution is None:

@@ -261,7 +261,12 @@ class PaperTracker:
         return (entry_notional + exit_notional) * rate
 
     def expire_stale(
-        self, position: Position, *, max_age_hours: float, last_price: Decimal
+        self,
+        position: Position,
+        *,
+        max_age_hours: float,
+        last_price: Decimal,
+        reason: str = "expired",
     ) -> Resolution | None:
         """Close a position that has gone nowhere for too long.
 
@@ -269,6 +274,13 @@ class PaperTracker:
         stays open forever, permanently consuming one of the two portfolio
         slots `risk.yaml` allows and blocking every later signal on that
         symbol.
+
+        `reason` exists because `close-paper` reuses this path with
+        `max_age_hours=0` to force a close, and the reason was hardcoded to
+        "expired" - so a position closed by hand was indistinguishable in the
+        journal from one the strategy timed out. Two of them were, and the
+        performance record cannot tell you which trades the strategy actually
+        decided unless the difference is written down.
         """
         if not position.is_open or not position.is_paper:
             return None
@@ -281,11 +293,11 @@ class PaperTracker:
 
         fees = self._round_trip_fees(position, last_price)
         self.positions.close(
-            position, exit_price=last_price, reason="expired", fees=fees
+            position, exit_price=last_price, reason=reason, fees=fees
         )
         return Resolution(
             symbol=position.symbol,
-            reason="expired",
+            reason=reason,
             exit_price=last_price,
             r_multiple=position.r_multiple,
             bar_time=datetime.now(tz=UTC),

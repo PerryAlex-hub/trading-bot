@@ -386,3 +386,45 @@ class TestIdempotencyToken:
                 symbol="BTCUSDT", side=Side.LONG, bar_time=BAR, purpose="paper_entry"
             )
         ) <= 32
+
+
+class TestCloseReasonIsHonest:
+    """A hand-closed position must not look like a strategy decision.
+
+    `close-paper` reuses expire_stale with max_age_hours=0, and the reason was
+    hardcoded to "expired" - so two positions closed by hand to free capacity
+    were recorded identically to ones the strategy timed out. The performance
+    record is the whole point of the journal, and it cannot separate the
+    strategy's decisions from mine unless the difference is written down.
+    """
+
+    def test_the_reason_reaches_the_journal(self, session, setup, size, spec) -> None:
+        signal = make_signal(session)
+        position = PaperTracker(session=session).open(
+            signal=signal, setup=setup, size=size, spec=spec
+        ).position
+        assert position is not None
+
+        resolution = PaperTracker(session=session).expire_stale(
+            position,
+            max_age_hours=0,
+            last_price=Decimal("93000"),
+            reason="manual_free_capacity",
+        )
+        assert resolution is not None
+        assert resolution.reason == "manual_free_capacity"
+        assert position.close_reason == "manual_free_capacity"
+
+    def test_it_still_defaults_to_expired(self, session, setup, size, spec) -> None:
+        """The scheduled monitor path must be unchanged."""
+        signal = make_signal(session)
+        position = PaperTracker(session=session).open(
+            signal=signal, setup=setup, size=size, spec=spec
+        ).position
+        assert position is not None
+
+        resolution = PaperTracker(session=session).expire_stale(
+            position, max_age_hours=0, last_price=Decimal("93000")
+        )
+        assert resolution is not None
+        assert resolution.reason == "expired"
