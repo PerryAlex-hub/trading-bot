@@ -52,10 +52,22 @@ per_trade:
   #   worth +7.59R into 17 worth +2.25R. A 1R trail sits inside the ordinary
   #   retracement of a 4h crypto trend, so it exits mid-move.
   #
-  # The finding that survived: the exit that works is to hold the direction
-  # and let the clock close it. Every mechanic tried so far that interrupts
-  # the hold has cost money. A breakeven threshold BELOW 1R is the next
-  # version worth testing, since that is where the losers actually turn.
+  # Sub-1R breakeven was then tested too, and also rejected. At 0.3R the
+  # rule fired on 61% of trades - so "it never gets a chance" was not the
+  # problem - and train expectancy still fell from +0.0656R to -0.0458R.
+  # 0.5R gave -0.0460R and 0.7R gave -0.0546R. Nothing beat leaving it off,
+  # so the holdout was never spent on it.
+  #
+  # Two reasons, both in the numbers. A breakeven exit is not free: closing
+  # at entry still pays spread and fees, so the breakeven bucket is NEGATIVE
+  # (-3.10R over 50 trades) rather than a scratch. And those trades came out
+  # of the timeout bucket, which earns +0.33R mean - the rule mostly protects
+  # losses that were going to become small wins.
+  #
+  # THE FINDING, now from three independent tests: any mechanic that closes a
+  # trade early converts a profitable hold into a small loss. Hold the
+  # direction and let the clock close it. Do not re-test trailing stops or
+  # breakeven moves on this strategy without a new reason.
   exits:
     breakeven_at_r: null
     trail_start_r: null
